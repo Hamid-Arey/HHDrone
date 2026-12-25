@@ -1,0 +1,3 @@
+# Desktop unit tests use mocked camera and PWM hardware.
+# Raspberry Pi runtime dependencies: see docs/hardware.md.
+numpy

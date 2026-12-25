@@ -1,216 +1,108 @@
-# Raspberry Pi 4B / NoIR V2 IR tracking and BB84 simulation
+# HHDrone
 
-Run everything from this directory with the Pi's Python environment:
+**Infrared target tracking, pan/tilt control, and an educational BB84 simulation on Raspberry Pi.**
+
+![HHDrone: follow the signal. Infrared tracking with a Raspberry Pi 4B and NoIR V2 camera.](docs/assets/banner.svg)
+
+[![Tests](https://github.com/Hamid-Arey/HHDrone/actions/workflows/tests.yml/badge.svg)](https://github.com/Hamid-Arey/HHDrone/actions/workflows/tests.yml)
+![Platform: Raspberry Pi 4B](https://img.shields.io/badge/platform-Raspberry_Pi_4B-a6e3b8?style=flat-square)
+![Camera: NoIR V2](https://img.shields.io/badge/camera-NoIR_V2-94bfff?style=flat-square)
+
+[Hardware & setup](docs/hardware.md) · [Usage & CSV reference](docs/usage.md) · [Contributing](CONTRIBUTING.md)
+
+## Overview
+
+HHDrone finds a blinking infrared target, confirms its **5 Hz** signature, and uses a PD controller to steer a two-axis gimbal toward the center of the camera image. The same capture loop feeds target measurements into a BB84 simulation and logs the results to CSV.
+
+| Capability | What it does |
+| --- | --- |
+| Target selection | Tracks individual bright sources and confirms a 4.5–5.5 Hz blink rate. |
+| Gimbal control | Searches with a pan sweep, centers confirmed targets, and holds position through brief losses. |
+| Camera timing | Uses sensor timestamps to measure blinking; requests 640 × 480 at 90 FPS. Actual throughput varies. |
+| Experiment logging | Records pixel offsets, simulated QBER, key length, and modeled rate estimates. |
+| Flexible operation | Supports a live preview, headless operation, and camera tracking with servos disabled. |
+
+> **Project scope:** the camera and servo control use real hardware; BB84 is a software simulation. Pixel displacement and blob radius are uncalibrated proxies, and the simulation omits error correction and privacy amplification. Its output is unsuitable for production encryption.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[NoIR V2 camera] --> B[OpenCV bright-source detection]
+    B --> C[5 Hz blink confirmation]
+    C --> D[Current target offsets]
+    D --> E[PD controller]
+    E --> F[Pan / tilt gimbal]
+    D --> G[BB84 simulation]
+    G --> H[CSV log]
+```
+
+Tracking and servo updates run once per processed frame. BB84 batches are sampled separately, once per second by default. While the LED is dark, the servos hold their angles; after target loss, the search resumes following a five-second hold from the last confirmed visible detection.
+
+## Run on a Raspberry Pi
+
+You need a **Raspberry Pi 4B**, a **NoIR V2 camera**, a **5 Hz blinking IR target**, and, for gimbal control, two suitable servos with an external power supply and shared ground.
 
 ```sh
-python3 MAIN_FINAL.py
+git clone https://github.com/Hamid-Arey/HHDrone.git
+cd HHDrone
 ```
 
-The default run lasts 120 seconds, enables the gimbal on BCM GPIO 12 (pan)
-and 13 (tilt), and writes `results.csv`. Tracking runs on every captured frame;
-BB84 is sampled once per second. A live camera window opens by default, with
-the center and tracked target marked. Press q in the window, close the window,
-or press Ctrl+C to stop.
-
-CSV output includes current drone/IR-target pixel coordinates `x`, `y` (origin
-at the top left), center-relative `dx = x - center_x`, `dy = y - center_y`
-(positive right/down), and resultant `r = sqrt(dx*dx + dy*dy)`. At 640 x 480
-the center pixel is (320, 240). Coordinates are blank when no current target
-is detected; historical rows without coordinates remain blank.
-`w` is the detected blob radius used as the simulated connection-width proxy;
-larger values apply a greater rate penalty as described below.
-CSV output also includes `qber_below_11_percent` (`TRUE` only for QBER < 0.11)
-and `useful` (`TRUE` when that threshold passes and key length is at least 8).
-QBER remains a fraction: 0.11 means 11%; exactly 11% fails.
-`sampling_rate_hz` measures BB84 batches per second using elapsed time between
-samples; the first row uses `1 / --interval`. This includes processing delays
-and is separate from camera FPS. Set `--interval` to change the batch interval.
-`estimated_useful_keys_per_second` is zero for rejected or short keys; otherwise
-it is `floor(key_length / 8) * sampling_rate_hz / (1 + w*w)`.
-This counts complete 8-bit chunks with an assumed inverse-area width penalty,
-so larger `w` reduces the estimated rate at fixed key length and sampling rate.
-The penalty is an uncalibrated simulation assumption, not measured throughput.
-The existing photon-survival model also depends on `r` and `w`, so stochastic
-key lengths can vary independently of this penalty. Historical CSV rows use
-their recorded timestamps, with a one-second interval assumed for the first row.
+Follow the [hardware setup guide](docs/hardware.md) to install the camera packages, create `.venv`, configure hardware PWM, and check wiring and servo travel before running.
 
 ```sh
-python3 MAIN_FINAL.py --show --runtime 120
-python3 MAIN_FINAL.py --no-servos --runtime 30
+# Camera preview and gimbal control; stop with q, window close, or Ctrl+C.
+.venv/bin/python MAIN_FINAL.py --runtime 120 --output capture.csv
+
+# SSH session without a graphical desktop.
+.venv/bin/python MAIN_FINAL.py --headless --output capture.csv
+
+# Camera tracking and logging with servo control disabled.
+.venv/bin/python MAIN_FINAL.py --no-servos --runtime 30 --output capture.csv
 ```
 
-The camera window requires a graphical desktop on the Pi (local or remote).
-For SSH sessions without a desktop, use `python3 MAIN_FINAL.py --headless`.
-`arm.py` starts the same combined program. Do not run a second camera script
-at the same time.
+These commands still require the Pi camera. Gimbal control also requires permission to access the PWM channels; the [setup guide](docs/hardware.md#permissions-and-first-run) covers this. Run one camera/servo program at a time.
 
-## Pi environment and hardware
+`arm.py` runs the same program and accepts the same options. See the [full CLI reference](docs/usage.md#command-line-options) for sampling intervals, PD gains, and axis inversion.
 
-The Python environment must provide `numpy`, `cv2` (OpenCV), `picamera2`, and,
-when servos are enabled, `rpi-hardware-pwm` with the Pi 4 PWM overlay enabled.
-Use a Raspberry Pi OS environment with working Picamera2 camera support.
-The camera must support the resolution and requested frame rate configured
-in `OpenCV_initialization.py`; lower `FPS` if your camera cannot sustain it.
+## Explore the included data
 
-Camera configuration requests 640 x 480 at 90 FPS for the NoIR V2, explicitly
-selecting the 640 x 480, 10-bit sensor mode (cropped field of view).
-Actual processing rate depends on exposure and Pi workload.
+| File | Contents |
+| --- | --- |
+| [`results_recorded.csv`](results_recorded.csv) | Original recorded run, including missing-target rows and the simulation output captured during that run. |
+| [`results.csv`](results.csv) | **Synthetic demonstration:** an engineered 60% successful-batch scenario with invented coordinates and adjusted simulation values. Rows are marked `SYNTHETIC_60_PERCENT_SCENARIO`. |
 
-Servo signals use **BCM GPIO12 (pan, physical header pin 32)** and
-**BCM GPIO13 (tilt, physical header pin 33)**. Hardware PWM is fixed to these
-pins by the overlay below. `--pin-numbering physical` is rejected when servos
-are enabled: header pins 12/13 do not provide the required pair of PWM outputs.
-Confirm your servos' pulse range and travel limits before attaching the load.
-Without a confirmed target, pan sweeps at 18 degrees/second between -90 and
-+90 degrees, three times the previous 6 degrees/second search speed; tilt holds its current angle.
-Once the 5 Hz light is confirmed, the sweep stops and both axes use PD
-corrections to center it. Defaults are Kp=0.8 and Kd=0.01, with a 12-pixel
-deadzone and tracking speed capped at 120 degrees/second per axis. The controller
-retains an established lock through blink-off phases and brief processing gaps.
-After losing the target, both axes hold their angles for 5 seconds from the
-last current locked detection. Reacquisition restarts that timer. Only after
-the hold expires does the 18 degrees/second search sweep resume. Old target coordinates are never reused.
-Derivative history resets during missing frames to prevent reacquisition kicks.
-Damping can stop a correction but cannot reverse it away from the target.
+The synthetic scenario does not establish measured tracking accuracy or communication performance. See the [CSV reference and data provenance](docs/usage.md#csv-output) before interpreting either file.
+
+Use `--output capture.csv` for new runs: the default output path is `results.csv`, and each run overwrites its output file. Generated captures matching `capture*.csv` are ignored by Git.
+
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| [`MAIN_FINAL.py`](MAIN_FINAL.py) | Combined capture loop, command-line interface, simulation sampling, and CSV logging. |
+| [`arm.py`](arm.py) | Compatibility entry point for the combined program. |
+| [`OpenCV_initialization.py`](OpenCV_initialization.py) | Camera configuration, capture timestamps, and exposure control. |
+| [`opencv.py`](opencv.py) | Bright-source detection, target offsets, and preview rendering. |
+| [`blink_tracker.py`](blink_tracker.py) | Per-source association and blink-frequency lock. |
+| [`pd_controller.py`](pd_controller.py) | Search, PD tracking, and hardware PWM servo output. |
+| [`BB84.py`](BB84.py) | Educational key-distribution simulation. |
+| [`servo_test.py`](servo_test.py) | Camera-free pan/tilt movement check. |
+| [`scripts/`](scripts/) | Synthetic demonstration data generation. |
+| [`tests/`](tests/) | Unit tests with simulated camera and PWM hardware. |
+| [`docs/`](docs/) | Hardware setup, operating instructions, and data reference. |
+
+## Local development
+
+The tests run on a desktop with **NumPy**; camera and servo dependencies are mocked. Install the development dependencies in a virtual environment:
 
 ```sh
-sudo .venv/bin/python MAIN_FINAL.py --headless --kp 0.8 --kd 0.01
+python -m venv .venv
+# Linux / macOS
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Default tracking directions are pan +1 and tilt -1, reversed from the earlier
-configuration. At a steady 100-pixel error the proportional speed is now
-80 degrees/second, up to a 120 degrees/second cap per axis. The actual
-servo speed depends on the motor and load; during blink-off phases it holds.
-Use `--invert-pan` or `--invert-tilt` if the corresponding tracking axis moves
-the light away from center. `--invert-pan` also reverses initial search direction.
-Hardware PWM remains at 50 Hz on GPIO12/GPIO13. Use a suitable servo supply
-with a shared ground to the Pi. Camera preview and BB84 logging still use
-confirmed 5 Hz detections.
+On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`. On the Pi, use the environment created by the hardware guide so it can access the system camera packages.
 
-The BB84 code is a simulation, not an optical quantum communication system.
-It models photon survival using pixel offset and detected blob radius; these
-are uncalibrated proxies for physical beam displacement and beam width. A
-missing target yields an empty key and QBER 1.0 as an untrusted sentinel.
-The simulation does not perform error correction or privacy amplification;
-its resulting bits must not be used as production encryption keys.
-
-## Local checks
-
-```sh
-python3 -m unittest discover -s tests -v
-```
-
-Tests cover BB84, the combined loop, CSV output, cleanup, and servo control
-with simulated hardware. Camera image processing and physical motion require
-validation on the Pi.
-
-## Jitter or one axis not moving
-
-The combined program drives the Pi 4 hardware PWM channels through the Linux
-PWM interface using `rpi-hardware-pwm`. GPIO Zero, lgpio and pigpiod are no
-longer used. Both channels run at 50 Hz. Angles -90/0/+90 map to pulse widths
-1/1.5/2 ms, matching the previous servo defaults. Hardware keeps generating
-pulses independently of camera processing; delayed frames can still delay
-updates to the requested angle.
-
-On the Pi, edit `/boot/firmware/config.txt` (`/boot/config.txt` on older OS
-versions). Under `[all]`, set the following, replacing any existing conflicting
-PWM overlay and `dtparam=audio=on` line. Analog audio shares the PWM peripheral.
-
-```ini
-[all]
-dtparam=audio=off
-dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4
-```
-
-Reboot, then install the Python dependency in a virtual environment that can
-also access the Pi's system camera packages:
-
-```sh
-sudo reboot
-# After reconnecting, in ~/Documents/team10:
-sudo apt install python3-venv
-python3 -m venv --system-site-packages .venv
-.venv/bin/python -m pip install rpi-hardware-pwm
-ls /sys/class/pwm/pwmchip0
-```
-
-Copy updated `MAIN_FINAL.py`, `pd_controller.py` and `servo_test.py` together.
-Test the outputs with clearance for movement. If your account does not have
-write permission to the PWM sysfs files, these commands run with root access:
-
-```sh
-sudo .venv/bin/python servo_test.py
-sudo .venv/bin/python MAIN_FINAL.py --headless
-```
-
-With PWM write permission configured for your account, run
-`.venv/bin/python MAIN_FINAL.py` normally for the camera preview. Do not run
-another program using the same PWM channels concurrently. There is no software
-PWM fallback if hardware setup is missing.
-
-The camera-free test commands pan and then tilt through 0, -10, 0, +10, 0
-degrees with two seconds at each angle. It initializes both servos at center;
-provide clearance for that initial motion. Stop other servo programs first.
-
-For default BCM numbering, pan signal is physical pin 32 (GPIO12) and tilt
-signal is physical pin 33 (GPIO13). Both grounds and the external servo supply
-negative must connect to Pi ground. Supply voltage must match the servo rating,
-and the supply must support both motors' combined stall current.
-
-If an axis jitters while holding a fixed command in this test, camera detection
-is not the cause. Check power, ground, connections, servo, and mechanical load.
-To isolate a stationary pan motor, power off and swap only the two signal leads:
-if that motor works on the tilt output, inspect the pan wiring/output; if it
-still does not work, inspect its power, motor and mechanism. Restore the leads
-before running the sweep again.
-
-References: [hardware PWM library and overlay setup](https://github.com/Pioreactor/rpi_hardware_pwm)
-and [Raspberry Pi PWM overlay reference](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/arch/arm/boot/dts/overlays/README).
-
-## 5 Hz light selection
-
-Each bright blob is tracked separately. Acquisition requires at least four
-blink periods with a median frequency of 4.5–5.5 Hz and consistent periods
-within 45 ms of 200 ms. The established target gets priority in association,
-with smoothed velocity prediction and size checks. Its matching radius adapts
-to motion up to 140 pixels; overlapping identical lights can still be ambiguous.
-Single-frame dimming at 90 FPS is debounced (off intervals below 25 ms are not
-counted as new blink edges). Once locked, occasional missed complete flashes
-are tolerated when measuring periods. Visual lock expires after 1 second without
-seeing the target or sufficient evidence of 5 Hz blinking, but the gimbal
-continues holding until 5 seconds after the last locked detection. A steady light or
-changed blink frequency eventually releases lock; there is no indefinite latch.
-
-Only current on-phase coordinates steer the gimbal. Motion predictions are
-used for matching, never to command servos while the LED is invisible. During
-off phases the servos hold and the yellow vector shows the last measurement.
-The preview displays LOCKED, holding through blink/gap, or SEARCHING.
-
-Blink timing uses SensorTimestamp metadata from the same capture request as
-the image, so processing latency does not alter measured frequency. Camera
-buffer requests are released even on image errors. Cached-frame queuing is
-disabled. A lighter 3x3 blur replaces the old 5x5 blur and morphological opening,
-which could erase small LEDs; small contours are still filtered by area.
-Headless mode skips all preview rendering. Real camera/servo testing remains
-necessary; exposure, threshold and extreme motor movement can still affect
-visibility.
-
-Deploy `blink_tracker.py` alongside the updated `opencv.py` and
-`OpenCV_initialization.py` on the Pi.
-
-Vector calculation, detection and servo commands run once per processed frame,
-with no separate refresh timer. The requested camera rate is 90 FPS; actual
-processing throughput can be lower. Per-frame console output is disabled by
-default to avoid slowing the loop. Servo hardware pulses remain at 50 Hz.
-
-## Exposure during tracking
-
-Before acquisition, the camera uses automatic exposure/gain. On the first
-confirmed visible LED detection, its ExposureTime and AnalogueGain metadata
-are saved and applied with automatic exposure disabled. These settings stay
-fixed during tracking, blink-off phases, and the full 5-second loss hold.
-Reacquiring within that hold does not change exposure or gain. Automatic
-exposure resumes only when the hold expires and searching resumes. Separate
-manual exposure/gain mode controls are also set when the installed libcamera
-supports them. Camera controls can take several frames to take effect.
+The [test workflow](.github/workflows/tests.yml) runs the existing suite on Python 3.11–3.14. Tests cover the pipeline, tracking state, timestamps, CSV output, cleanup, and servo commands. Camera visibility, exposure, electrical setup, and physical motion still need validation on the Pi. See [Contributing](CONTRIBUTING.md) for the development workflow.
